@@ -310,435 +310,98 @@ def engine():
     group_mg_ml = group_world.Incl([RANK_MG,] + rank_ml)
     comm_mg_ml = comm_world.Create_group(group_mg_ml, tag=t_ml_mg)
 
+    # Set up error logging:
+    if os.path.exists(err_log):
+        errout = open(err_log, 'a')
+    else:
+        errout = open(err_log, 'w')
+    sys.stderr = errout
+
     ##### Generator Process (Gene) #####
     # Propagate trajectories. Send coordinates to PL through EXCHANGE
     if rank in rank_gene:
-        if os.path.exists(err_log):
-            errout = open(err_log, 'a')
-        else:
-            errout = open(err_log, 'w')
-        sys.stderr = errout                        # set up error std output
 
-        from pal.interface import GeneInterface
+        from pal.generator_interface import GeneInterface
         assert "generator" in usr_pkg.keys(), "User defined generator not found in usr_pkg."
         gene_module = load_module(usr_pkg["generator"], "generator")
-        gene_worker = GeneInterface(rank, result_dir, gene_module)          # set up interface to user defined generator
-
-        stop_run = False
-        data_to_gene = None
-        comm_data_size = True
-        while not stop_run:
-            # generate new data based on prediction from Pred
-            # data_to_gene intilized to be None
-            stop_run, data_to_pred = gene_worker.generate_new_data(data_to_gene)
-
-            ##########################################
-            #    send data to Pred through EXCHANGE    #
-            ##########################################
-            # communicate the data size info
-            if comm_data_size:
-                data_size_send = np.array([data_to_pred.shape[0] + 1,], dtype=DINT)
-                data_size_gather = None
-                # data size info gathered by the controller
-                comm_gene_ex.Gather([data_size_send, MPI.LONG], [data_size_gather, MPI.LONG], root=0)
-            else:
-                # valid data size is fixed
-                tmp = np.array([data_to_pred.shape[0] + 1,], dtype=DINT)
-                assert tmp.shape == data_size_send.shape, "Error at Generator: size is not fixed for data_to_pred returned by UserGene.generate_new_data(). Check your implementation or set fixed_size_data to False in al_setting."
-                assert (tmp == data_size_send).all(), "Error at Generator: size is not fixed for data_to_pred returned by UserGene.generate_new_data(). Check your implementation or set fixed_size_data to False in al_setting."
-
-            # send data to EXCHANGE controller kernel
-            stop_signal = 1.0 if stop_run else 0.0
-            data_sent = np.append([stop_signal,], data_to_pred, axis=0).astype(DFLOAT, copy=False)
-            data_received = None
-            displs = None
-            counts = None
-            comm_gene_ex.Gatherv([data_sent, MPI.DOUBLE], [data_received, counts, displs, MPI.DOUBLE], root=0)
-            ################# Done ##################
-
-            #################################################
-            #    receive data from Pred through EXCHANGE    #
-            #################################################
-            # communicate the data size info
-            if comm_data_size:
-                data_size_recv = np.empty((1,), dtype=DINT)
-                data_size_gather = None
-
-                if fixed_size_data:
-                    # communicate data size info only once if sizes are fixed
-                    comm_data_size = False
-
-                # data size info scattered by the controller
-                comm_gene_ex.Scatter([data_size_gather, MPI.LONG], [data_size_recv, MPI.LONG], root=0)
-                data_size_recv = int(data_size_recv[0])
-
-            # receive data from EXCHANGE controller kernel
-            recvbuf = np.empty((data_size_recv,), dtype=DFLOAT)
-            sendbuf = None
-            counts = None
-            displs = None
-            comm_gene_ex.Scatterv([sendbuf, counts, displs, MPI.DOUBLE], [recvbuf, MPI.DOUBLE], root=0)
-            # organize received data
-            stop_run = True if recvbuf[0] == 1 else False
-            save_progress = True if recvbuf[1] == 1 else False
-            data_to_gene = recvbuf[2:]
-            ################# Done ##################
-
-            if save_progress:
-                # save the current state and data of the generator
-                gene_worker.save_progress(stop_run)
-
-        # call stop run before terminating
-        gene_worker.stop_run()
-
-        print(f"Rank {rank}: Generator process terminated.")
-
+        gene_worker = GeneInterface(
+            comm_gene_ex=comm_gene_ex,
+            rank=rank,
+            result_dir=result_dir,
+            gene_module=gene_module,
+        )          # set up interface to user defined generator
+        gene_worker.run_kernel(fixed_size_data=fixed_size_data)
 
     ##### prediction Process (Pred) #####
     # Recive input data from Prop through EXCHANGE, make predictions and send back to Prop through EXCHANGE
     # Copy new model/scaler weights from ML process and update models
     if rank in rank_pred:
-        if os.path.exists(err_log):
-            errout = open(err_log, 'a')
-        else:
-            errout = open(err_log, 'w')
-        sys.stderr = errout                        # set up error std output
-
         if len(gpu_pred) == 0:
             gpu_i = -1
         else:
             gpu_i = gpu_pred[rank_pred.index(rank)]
-        from pal.interface import ModelInterface
+        from pal.model_interface import ModelInterface
         assert "model" in usr_pkg.keys(), "User defined model not found in usr_pkg."
         model_module = load_module(usr_pkg["model"], "model_pred")
-        pl_worker = ModelInterface(rank, result_dir, gpu_i, "predict", model_module)
-
-        stop_run = False                           # stop signal from generators to shutdown entire active learning workflow
-        stop_run_2 = False                         # stop signal from training kernel to shutdown entire active learning workflow
-        comm_data_size = True
-        req_weight = None                          # MPI request object to check the communication status
-        while not stop_run:
-            if req_weight is None:
-                # start the communication process with ML to receive new model weights
-                weight_collect = None
-                weight_array = np.empty((pl_worker.get_weight_size()+1,), dtype=DFLOAT)
-                req_weight = comm_ml_pred.Iscatter([weight_collect, MPI.DOUBLE], [weight_array, MPI.DOUBLE], root=0)
-            elif req_weight.Test():
-                # new weights received
-                # update the prediction model weights
-                print(f"Rank {rank}: Weight receive.")
-                req_weight = None
-                stop_run_2 = (weight_array[0] == 1)
-                pl_worker.update(weight_array[1:])
-                del weight_array
-                gc.collect()
-
-            #######################################################
-            #    receive new inputs from Gene through EXCHANGE    #
-            #######################################################
-            if comm_data_size:
-                data_size_recv = np.empty((n_gene+1,), dtype=DINT)
-
-                # data size info scattered by the controller
-                comm_pred_ex.Bcast([data_size_recv, MPI.LONG], root=0)
-                #data_size_total = np.sum(data_size_recv) + 1
-                data_section = [sum(data_size_recv[:i]) for i in range(1, data_size_recv.shape[0])]
-
-            # receive data from EXCHANGE controller kernel
-            recvbuf = np.empty((np.sum(data_size_recv),), dtype=DFLOAT)
-            comm_pred_ex.Bcast([recvbuf, MPI.DOUBLE], root=0)
-            #sendbuf = None
-            #counts = None
-            #displs = None
-            #comm_pred_ex.Scatterv([sendbuf, counts, displs, MPI.DOUBLE], [recvbuf, MPI.DOUBLE], root=0)
-            # organize received data
-            stop_run = True if recvbuf[0] == 1 else False
-            data_to_pred = np.split(recvbuf, data_section, axis=0)[1:]
-            ################# Done ##################
-
-            if stop_run:
-                # active learning stoped by generators
-                break
-            # stop signal from the training kernel
-            stop_run = stop_run_2
-
-            # make prediction
-            data_to_gene = pl_worker.predict(data_to_pred)
-
-            ######################################################
-            #    send prediction back to Gene through EXCHANGE   #
-            ######################################################
-            # organize the data_to_gene to be collected by Exchange
-            data_size_send = np.empty((len(data_to_gene),), dtype=DINT)
-            data_send = []
-            for i in range(0, len(data_to_gene)):
-                data_size_send[i] = len(data_to_gene[i])
-                data_send = np.append(data_send, data_to_gene[i], axis=0)
-            # communicate the data size info
-            if comm_data_size:
-                data_size_gather = None
-
-                if fixed_size_data:
-                    # communicate data size info only once if sizes are fixed
-                    comm_data_size = False
-                    data_size_send_record = data_size_send.copy()
-
-                # data size info gathered by the controller
-                comm_pred_ex.Gather([data_size_send, MPI.LONG], [data_size_gather, MPI.LONG], root=0)
-            else:
-                assert data_size_send.shape == data_size_send_record.shape, "Error at Prediction: size is not fixed for data_to_gene returned by UserModel.predict(). Check your implementation or set fixed_size_data to False in al_setting."
-                assert (data_size_send == data_size_send_record).all(), "Error at Prediction: size is not fixed for data_to_gene returned by UserModel.predict(). Check your implementation or set fixed_size_data to False in al_setting."
-
-            # send data to EXCHANGE controller kernel
-            stop_signal = 1.0 if stop_run else 0.0
-            data_send = np.append([stop_signal,], data_send, axis=0)
-            data_received = None
-            comm_pred_ex.Gather([data_send, MPI.DOUBLE], [data_received, MPI.DOUBLE], root=0)
-            ################# Done ##################
-
-        # call stop run before terminating
-        pl_worker.stop_run()
-
-        print(f"Rank {rank}: Prediction process terminated.")
-
+        pl_worker = ModelInterface(
+            comm_ml=comm_ml,
+            comm_ml_pred=comm_ml_pred,
+            comm_pred_ex=comm_pred_ex,
+            comm_mg_ml=comm_mg_ml,
+            rank=rank,
+            rank_ml=rank_ml,
+            result_dir=result_dir,
+            gpu_i=gpu_i,
+            mode="predict",
+            model_module=model_module,
+        )
+        pl_worker.run_prediction_kernel(fixed_size_data=fixed_size_data, n_gene=n_gene)
 
     ##### Machine learning Process (ML) #####
     # Receive inputs and labels from Oracle through MG
     # Retrain the model
     # Send weights to PL directly
     if rank in rank_ml:
-        if os.path.exists(err_log):
-            errout = open(err_log, 'a')
-        else:
-            errout = open(err_log, 'w')
-        sys.stderr = errout                        # set up error std output
-
         if len(gpu_ml) == 0:
             gpu_i = -1
         else:
             gpu_i = gpu_ml[rank_ml.index(rank)]
-        from pal.interface import ModelInterface
+        from pal.model_interface import ModelInterface
         assert "model" in usr_pkg.keys(), "User defined model not found in usr_pkg."
         model_module = load_module(usr_pkg["model"], "model_train")
-        ml_worker = ModelInterface(rank, result_dir, gpu_i, 'train', model_module)
-        # TODO model interface needs to be changed?
-
-        req_weight = None
-        stop_run = False
-        stop_retrain = False
-        #############################################################
-        # wait for the new training data before starting retraining #
-        #############################################################
-        # receive data size info
-        data_size_recv = np.empty((retrain_size*2+1,), dtype=DINT)
-        new_data_req = comm_mg_ml.Ibcast([data_size_recv, MPI.LONG], root=0)
-        new_data_req.wait()
-        # receive new data points
-        recv_data = np.empty((np.sum(data_size_recv),), dtype=DFLOAT)
-        comm_mg_ml.Bcast([recv_data, MPI.DOUBLE], root=0)
-        # organize received data
-        stop_run = True if recv_data[0] == 1 else False
-        oracl_data_arrive = int(recv_data[1])    # indicate the number of data in the oracle buffer of MG
-        data_section = [sum(data_size_recv[:i]) for i in range(1, data_size_recv.shape[0])]
-        new_data = np.split(recv_data, data_section, axis=0)[1:]
-        assert len(new_data) == retrain_size*2, f"Error at ML: number of elements received at ML is {len(new_data)} and not match the retrain_size {retrain_size}."
-        # split the input and target of the new training data
-        dataset_new = []
-        for i in range(0, len(new_data), 2):
-            dataset_new.append([new_data[i], new_data[i+1]])
-        ########################## END ##############################
-
-        if not stop_run:
-            ml_worker.add_trainingset(dataset_new)
-            if adjust_orcale and oracl_data_arrive != -1: # and stop_retrain
-                # TODO check stop_retrain condition.
-                # receive data size info
-                data_size_recv = np.empty((oracl_data_arrive,), dtype=DINT)
-                comm_mg_ml.Bcast([data_size_recv, MPI.LONG], root=0)
-                # receive oracle data
-                to_orcl_buffer = np.empty((np.sum(data_size_recv),), dtype=DFLOAT)
-                comm_mg_ml.Bcast([to_orcl_buffer, MPI.DOUBLE], root=0)
-                data_section = [sum(data_size_recv[:i]) for i in range(1, data_size_recv.shape[0])]
-                to_orcl_buffer = np.split(to_orcl_buffer, data_section, axis=0)
-                # make prediction with up-to-date models
-                pred_res = ml_worker.predict(to_orcl_buffer)
-                # send prediction back to MG
-                data_size_send = np.empty((len(pred_res),), dtype=DINT)
-                data_send = []
-                for i in range(0, len(pred_res)):
-                    data_size_send[i] = len(pred_res[i])
-                    data_send = np.append(data_send, pred_res[i], axis=0)
-                comm_mg_ml.Gather([data_size_send, MPI.LONG], [None, MPI.LONG], root=0)
-                comm_mg_ml.Gather([data_send, MPI.DOUBLE], [None, MPI.DOUBLE], root=0)
-                # free memory
-                del pred_res, data_send
-                gc.collect()
-        while not stop_run:
-            # start non-blocking MPI receive process for new training data
-            data_size_recv = np.empty((retrain_size*2+1,), dtype=DINT)
-            new_data_req = comm_mg_ml.Ibcast([data_size_recv, MPI.LONG], root=0)
-
-            # start retraining while waiting for new training data
-            if not stop_retrain:
-                stop_run_1 = ml_worker.retrain(new_data_req)
-
-            # wait for receiving new data points
-            # retrainig should stop before or when receiving new data points
-            new_data_req.wait()
-            recv_data = np.empty((np.sum(data_size_recv),), dtype=DFLOAT)
-            comm_mg_ml.Bcast([recv_data, MPI.DOUBLE], root=0)
-
-            # organize received data
-            stop_run_2 = True if recv_data[0] == 1 else False
-
-            if stop_run_2:
-                break
-
-            oracl_data_arrive = int(recv_data[1])    # indicate the number of data in the oracle buffer of MG
-            data_section = [sum(data_size_recv[:i]) for i in range(1, data_size_recv.shape[0])]
-            new_data = np.split(recv_data, data_section, axis=0)[1:]
-            assert len(new_data) == retrain_size*2, f"Error at ML: number of elements received at ML is {len(new_data)} and not match the retrain_size {retrain_size}."
-            # split the input and target of the new training data
-            dataset_new = []
-            for i in range(0, len(new_data), 2):
-                dataset_new.append([new_data[i], new_data[i+1]])
-
-            # TODO check sto_retrain, stop_run conditions.
-            if adjust_orcale and oracl_data_arrive != -1:
-                # receive data size info
-                data_size_recv = np.empty((oracl_data_arrive,), dtype=DINT)
-                comm_mg_ml.Bcast([data_size_recv, MPI.LONG], root=0)
-                # receive oracle data
-                to_orcl_buffer = np.empty((np.sum(data_size_recv),), dtype=DFLOAT)
-                comm_mg_ml.Bcast([to_orcl_buffer, MPI.DOUBLE], root=0)
-                data_section = [sum(data_size_recv[:i]) for i in range(1, data_size_recv.shape[0])]
-                to_orcl_buffer = np.split(to_orcl_buffer, data_section, axis=0)
-                # make prediction with up-to-date models
-                pred_res = ml_worker.predict(to_orcl_buffer)
-                # send prediction back to MG
-                data_size_send = np.empty((len(pred_res),), dtype=DINT)
-                data_send = []
-                for i in range(0, len(pred_res)):
-                    data_size_send[i] = len(pred_res[i])
-                    data_send = np.append(data_send, pred_res[i], axis=0)
-                comm_mg_ml.Gather([data_size_send, MPI.LONG], [None, MPI.LONG], root=0)
-                comm_mg_ml.Gather([data_send, MPI.DOUBLE], [None, MPI.DOUBLE], root=0)
-                # free memory
-                del pred_res, data_send
-                gc.collect()
-
-            # add new data points to the training set
-            ml_worker.add_trainingset(dataset_new)
-
-            # save the current progress/data/state of machine learning progress
-            ml_worker.save_progress(stop_run=False)
-
-            if stop_retrain: continue
-
-            # get model weights
-            weight_array = ml_worker.get_weight()
-
-            # collect weight array at the first ML process
-            if rank == rank_ml[0]:
-                weight_array_collect = np.empty((n_ml*(weight_array.shape[0]+1)), dtype=DFLOAT)
-            else:
-                weight_array_collect = None
-            comm_ml.Gather([np.append(np.array([stop_run_1,]).astype(DFLOAT),weight_array,axis=0), MPI.DOUBLE], [weight_array_collect, MPI.DOUBLE], root=0)
-
-            # distribute the weight array to each PL process
-            if rank == rank_ml[0]:
-                #stop_run_array = np.zeros(n_ml,)
-                if req_weight != None:
-                    req_weight.Wait()
-                stop_run_array = weight_array_collect.reshape(n_ml, weight_array.shape[0]+1)[:,0]
-                stop_run_1 = (stop_run_array != 0).any()
-                weight_array_collect.reshape(n_ml, weight_array.shape[0]+1)[:,0] = np.array([stop_run_1,]).astype(DFLOAT)
-                weight_array_collect = np.concatenate((np.append(np.array([stop_run_1,]).astype(DFLOAT), weight_array, axis=0), weight_array_collect), axis=0)
-                weight_array = np.empty((weight_array.shape[0]+1), dtype=DFLOAT)
-                req_weight = comm_ml_pred.Iscatter([weight_array_collect, MPI.DOUBLE], [weight_array, MPI.DOUBLE], root=0)
-
-            # broadcast the stop run signal to all training processes
-            stop_retrain = comm_ml.bcast(stop_run_1, root=0)
-
-            # free memory
-            del weight_array, weight_array_collect
-            gc.collect()
-
-        # call stop run before terminating
-        ml_worker.stop_run()
-
-        print(f"Rank {rank}: Training process terminated.")
-
+        ml_worker = ModelInterface(
+            comm_ml=comm_ml,
+            comm_ml_pred=comm_ml_pred,
+            comm_pred_ex=comm_pred_ex,
+            comm_mg_ml=comm_mg_ml,
+            rank=rank,
+            rank_ml=rank_ml,
+            result_dir=result_dir,
+            gpu_i=gpu_i,
+            mode="train",
+            model_module=model_module,
+        )
+        ml_worker.run_training_kernel(retrain_size=retrain_size, adjust_orcale=adjust_orcale, n_ml=n_ml)
 
     ##### Oracle Process (Orcl) #####
     # Receive inputs from MG and generate ground truth
     if rank in rank_orcl:
-        if os.path.exists(err_log):
-            errout = open(err_log, 'a')
-        else:
-            errout = open(err_log, 'w')
-        sys.stderr = errout                        # set up error std output
-
-        from pal.interface import OrclInterface
+        from pal.oracle_interface import OrclInterface
         assert "oracle" in usr_pkg.keys(), "User defined oracle not found in usr_pkg."
         oracle_module = load_module(usr_pkg["oracle"], "oracle")
-        orcl_worker = OrclInterface(rank, result_dir, oracle_module)
-
-        stop_run = False
-        tag_here = t_orcl_mg[rank_orcl.index(rank)]        # MPI tag for this Orcl process
-        while not stop_run:
-            # receive data size from MG
-            data_size_recv = np.empty((1,), dtype=DINT)
-            comm_world.Recv([data_size_recv, MPI.LONG], source=RANK_MG, tag=tag_here)
-
-            # receive input from MG
-            data_recv = np.empty((int(data_size_recv[0]),), dtype=DFLOAT)
-            comm_world.Recv([data_recv, MPI.DOUBLE], source=RANK_MG, tag=tag_here)
-            stop_run = True if data_recv[0] == 1 else False
-            input_for_orcl = data_recv[1:]
-
-            # check if MG has sent out stop signal
-            if stop_run:
-                break
-
-            # run orcale calculation for ground truth and stored in orcl_calc_res
-            orcl_calc_res = orcl_worker.run_calc(input_for_orcl)
-
-            # run orcale calculation for ground truth and stored in orcl_calc_res
-            #orcl_calc_res = {}
-            #greq = MPI.Grequest.Start(query_fn, free_fn, cancel_fn)
-            #orcl_thread = threading.Thread(target=orcl_worker.run_calc, name=f"orcl_{rank}", args=(input_for_orcl, orcl_calc_res, greq), daemon=True)
-            #orcl_thread.start()
-
-            # wait for orcale to finish calculation
-            #while not greq.Test():
-            #    time.sleep(1)
-
-            ############################################
-            # send results of orcale calculation to MG #
-            ############################################
-            # orcl_calc_res is stored in the list (to_ml_buffer) at MG and is sent to ML for retraining
-            # send data size info to MG
-            comm_world.Send([np.array([input_for_orcl.shape[0], orcl_calc_res.shape[0],], dtype=DINT), MPI.LONG], dest=RANK_MG, tag=tag_here)
-            # send data to MG
-            comm_world.Send([np.append(input_for_orcl, orcl_calc_res, axis=0), MPI.DOUBLE], dest=RANK_MG, tag=tag_here)
-            ####################END####################
-
-        # call stop run before terminating
-        orcl_worker.stop_run()
-
-        print(f"Rank {rank}: Oracle process terminated.")
+        orcl_worker = OrclInterface(
+            comm_world=comm_world,
+            rank=rank,
+            tag=t_orcl_mg[rank_orcl.index(rank)],
+            result_dir=result_dir,
+            oracle_module=oracle_module
+        )
+        orcl_worker.run_kernel()
 
 
     ##### EXCHANGE Process #####
     # Manage MPI communication among PL, Gene and MG processes
     if rank == RANK_EXCHANGE:
-        if os.path.exists(err_log):
-            errout = open(err_log, 'a')
-        else:
-            errout = open(err_log, 'w')
-        sys.stderr = errout                        # set up error std output
-
         def comm_ex_mg(comm, dest_rank, send_tag, data, data_type, req_list):
             """
             Communication between EX and MG.
