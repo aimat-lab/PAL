@@ -14,6 +14,8 @@ import json
 from argparse import ArgumentParser
 import warnings
 
+from pal.processes import _process_assignment
+
 DINT = np.int64
 DFLOAT = np.float64
 
@@ -181,105 +183,19 @@ def engine():
         assert type(task_per_node) is dict, '"task_per_node" in al_setting.py should be a dictionary.'
     else:
         run_timestamp = None
-    run_timestamp = comm_world.bcast(run_timestamp, root=RANK_MG)
-    comm_world.Barrier()
+    run_timestamp = comm_world.bcast(run_timestamp, root=RANK_MG) # TODO why is timestamp needed?
 
-    # assign task to processes
-    if not designate_task_number:
-        # assign randomly
-        # lists for process ranks
-        rank_pred = list(range(2, n_pred+2))
-        rank_gene = list(range(n_pred+2, n_gene+n_pred+2))
-        rank_orcl = list(range(n_gene+n_pred+2, n_orcl+n_gene+n_pred+2))
-        rank_ml = list(range(n_gene+n_orcl+n_pred+2, n_ml+n_gene+n_orcl+n_pred+2))
-
-    else:
-        # assign according to user designation
-        if rank == 0:
-            print("Assign tasks to each node according to settings in task_per_node...")
-        # read node name
+    # Get processor information for task assignment
+    if designate_task_number:
         current_processor = MPI.Get_processor_name()
-        # collect node info for all processes
         processor_list = comm_world.gather([rank, current_processor], root=0)
-        if rank == 0:
-            processor_info = {}
-            for l in processor_list:
-                if l[0] == RANK_EXCHANGE or l[0] == RANK_MG: continue
-                if not l[1] in processor_info.keys():
-                    processor_info[l[1]] = [l[0],]
-                else:
-                    processor_info[l[1]].append(l[0])
-            # check if the number of processors matches the user assignment
-            for kernel, lis in task_per_node.items():
-                if not lis is None:
-                    assert len(lis) == len(processor_info.keys()), f"{kernel} in task_per_node specify assignment for {len(lis)} \
-                                                                     nodes while {len(processor_info.keys())} available. Check the \
-                                                                     task_per_node in al_setting."
-        else:
-            processor_info = None
-        # broadcast the collected node info to all processes
-        processor_info = comm_world.bcast(processor_info, root=0)
-        # lists for process ranks
-        rank_pred = []
-        rank_gene = []
-        rank_orcl = []
-        rank_ml = []
-        rank_info = {    # record the task distribution on each node
-            "Prediction": {},
-            "Generator": {},
-            "Oracle": {},
-            "Learning": {},
-        }
-        # assign processes on each node to different tasks
-        node_idx = -1
-        for node in processor_info.keys():
-            node_idx += 1
-            # assign Prediction tasks
-            if len(rank_pred) < n_pred:
-                if not task_per_node['prediction'] is None:
-                    l1, l2 = np.split(processor_info[node], [min(task_per_node['prediction'][node_idx], n_pred-len(rank_pred)),])
-                else:
-                    l1, l2 = np.split(processor_info[node], [n_pred-len(rank_pred),])
-                rank_pred += l1.tolist()
-                processor_info[node] = l2.tolist()
-                rank_info["Prediction"][node] = rank_info["Prediction"].get(node, 0) + len(l1)
-                if len(processor_info[node]) == 0: continue
-            # assign Generator tasks
-            if len(rank_gene) < n_gene:
-                if not task_per_node['generator'] is None:
-                    l1, l2 = np.split(processor_info[node], [min(task_per_node['generator'][node_idx], n_gene-len(rank_gene)),])
-                else:
-                    l1, l2 = np.split(processor_info[node], [n_gene-len(rank_gene),])
-                rank_gene += l1.tolist()
-                processor_info[node] = l2.tolist()
-                rank_info["Generator"][node] = rank_info["Generator"].get(node, 0) + len(l1)
-                if len(processor_info[node]) == 0: continue
-            # assign Oracle tasks
-            if len(rank_orcl) < n_orcl:
-                if not task_per_node['oracle'] is None:
-                    l1, l2 = np.split(processor_info[node], [min(task_per_node['oracle'][node_idx], n_orcl-len(rank_orcl)),])
-                else:
-                    l1, l2 = np.split(processor_info[node], [n_orcl-len(rank_orcl),])
-                rank_orcl += l1.tolist()
-                processor_info[node] = l2.tolist()
-                rank_info["Oracle"][node] = rank_info["Oracle"].get(node, 0) + len(l1)
-                if len(processor_info[node]) == 0: continue
-            # assign Prediction tasks
-            if len(rank_ml) < n_ml:
-                if not task_per_node['learning'] is None:
-                    l1, l2 = np.split(processor_info[node], [min(task_per_node['learning'][node_idx], n_ml-len(rank_ml)),])
-                else:
-                    l1, l2 = np.split(processor_info[node], [n_ml-len(rank_ml),])
-                rank_ml += l1.tolist()
-                processor_info[node] = l2.tolist()
-                rank_info["Learning"][node] = rank_info["Learning"].get(node, 0) + len(l1)
-        if rank == 0:
-            assert len(rank_pred) == n_pred, f"Number of Prediction processes ({len(rank_pred)}) does not match n_pred ({n_pred}) after assignment. Check the task_per_node setting."
-            assert len(rank_gene) == n_gene, f"Number of Generator processes ({len(rank_gene)}) does not match n_gene ({n_gene}) after assignment. Check the task_per_node setting."
-            assert len(rank_orcl) == n_orcl, f"Number of Oracle processes ({len(rank_orcl)}) does not match n_orcl ({n_orcl}) after assignment. Check the task_per_node setting."
-            assert len(rank_ml) == n_ml, f"Number of Training processes ({len(rank_ml)}) does not match n_ml ({n_ml}) after assignment. Check the task_per_node setting."
-            print("Task distribution on each processor after assignment:")
-            print(rank_info)
+        processor_list = comm_world.bcast(processor_list, root=0)
+    else:
+        processor_list = None
+    rank_pred, rank_gene, rank_orcl, rank_ml, msg = _process_assignment(al_settings, processor_list)
+    if rank == 0 and msg is not None:
+        print(msg)
+
 
     # set up communicators between different groups of processes
     t_pred_ex = 0                           # mpi tag for communication between Pred and EXCHANGE process

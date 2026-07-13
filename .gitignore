@@ -1,3 +1,6 @@
+eggs/
+.eggs/
+build/
 log
 job_mpi.sh
 *.pyc
