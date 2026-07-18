@@ -6,7 +6,6 @@
 
 * Added command line interface and made code pip-installable (#PR 1 and 2).
 * Added 'orcl_penalty_time' to command line interface to allow the user to set a custom time interval to recheck a busy oracle process (#PR 3).
-* Split up kernel interfaces into separate modules to facilitate testing (#PR 5).
 
 ### Fixes
 
@@ -17,3 +16,9 @@
 ### Breaking Changes
 
 * Added command line interface and made code pip-installable (#PR 1 and 2).
+
+### Code Maintenance
+
+* Split up kernel interfaces into separate modules to facilitate testing (#PR 5).
+* Process assignment was moved to a separate module, refactored and tests were added (#PR 6)
+
