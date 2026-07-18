@@ -19,9 +19,9 @@ def _process_assignment(al_settings: dict, processor_list: list):
         for kernel, lis in al_settings["task_per_node"].items():
             if lis is not None and len(lis) != len(processor_info.keys()):
                 raise ValueError(
-                    f"{kernel} in task_per_node specify assignment for {len(lis)} \
-                      nodes while {len(processor_info.keys())} available. Check the \
-                      task_per_node in al_setting."
+                    f"{kernel} in task_per_node specify assignment for {len(lis)} " +
+                    f"nodes while {len(processor_info.keys())} available. Check the " +
+                    "task_per_node in al_setting."
                 )
 
         # lists for process ranks
@@ -78,10 +78,10 @@ def _process_assignment(al_settings: dict, processor_list: list):
                 rank_ml += l1.tolist()
                 processor_info[node] = l2.tolist()
                 rank_info["Learning"][node] = rank_info["Learning"].get(node, 0) + len(l1)
-        assert len(rank_pred) == n_pred, f"Number of Prediction processes ({len(rank_pred)}) does not match n_pred ({n_pred}) after assignment. Check the task_per_node setting."
-        assert len(rank_gene) == n_gene, f"Number of Generator processes ({len(rank_gene)}) does not match n_gene ({n_gene}) after assignment. Check the task_per_node setting."
-        assert len(rank_orcl) == n_orcl, f"Number of Oracle processes ({len(rank_orcl)}) does not match n_orcl ({n_orcl}) after assignment. Check the task_per_node setting."
-        assert len(rank_ml) == n_ml, f"Number of Training processes ({len(rank_ml)}) does not match n_ml ({n_ml}) after assignment. Check the task_per_node setting."
+        print(rank_info)
+        for rank, label in [(rank_pred, "pred_process"), (rank_gene, "gene_process"), (rank_orcl, "orcl_process"), (rank_ml, "ml_process")]:
+            if len(rank) != al_settings[label]:
+                raise ValueError(f"Number of Prediction processes ({len(rank)}) does not match {label} ({al_settings[label]}) after assignment. Check the task_per_node setting.")
         return rank_pred, rank_gene, rank_orcl, rank_ml, f"Task distribution on each processor after assignment: {rank_info}."
     else:
         # assign by order
