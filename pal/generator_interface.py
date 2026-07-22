@@ -1,13 +1,9 @@
 
-import sys
 import numpy as np
 from mpi4py import MPI
 
 DINT = np.int64
 DFLOAT = np.float64
-
-RANK_EXCHANGE = 0                                  # rank of exchange process
-RANK_MG = 1                                        # rank of manager process
 
 
 class GeneInterface(object):
