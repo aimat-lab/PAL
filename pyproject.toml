@@ -3,7 +3,7 @@ requires = ["setuptools>=64.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "PAL"
+name = "pal"
 version = "3.0.0.dev"
 description = "Parallel active learning infrastructure."
 readme = "README.md"
