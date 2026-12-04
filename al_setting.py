@@ -43,4 +43,4 @@ AL_SETTING = {
     "dynamic_orcale_list": True,           # adjust data points for orcale calculation based on ML predictions everytime when retrainings finish
     "gpu_pred": [0, 1],                    # gpu index list for prediction processes
     "gpu_ml": [2, 3],                      # gpu index list for machine learning
-    }
+}
